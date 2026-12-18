@@ -62,3 +62,6 @@ Desktop.ini
 *.temp
 *.cache
 .cache/
+
+# Temporary Git migration backup
+.git.sha1-backup/
