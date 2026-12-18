@@ -1,0 +1,925 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OBS Overlay - __SCENE_NAME__</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: __WIDTH__px;
+      height: __HEIGHT__px;
+      background: transparent !important;
+      overflow: hidden;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+    }
+    #scene-root {
+      position: relative;
+      width: __WIDTH__px;
+      height: __HEIGHT__px;
+      overflow: hidden;
+      background: transparent;
+    }
+    .ovl-layer {
+      position: absolute;
+      transform-origin: center center;
+    }
+    .ovl-animation {
+      width: 100%;
+      height: 100%;
+      transform-origin: center center;
+    }
+    .ovl-text {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.2;
+      padding: 4px;
+    }
+    .ovl-media {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .ovl-icon {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .ovl-icon svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .ovl-webcam-wrap {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      overflow: hidden;
+      background: rgba(18, 18, 21, 0.35);
+    }
+    .ovl-webcam-fallback {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: rgba(244, 244, 245, 0.75);
+      font-size: 16px;
+      border: 2px dashed rgba(249, 115, 22, 0.55);
+    }
+    #alert-root {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483647;
+      pointer-events: none;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #alert-root.active {
+      display: flex;
+    }
+    .alert-card {
+      max-width: 70%;
+      text-align: center;
+      padding: 22px 34px;
+      border-radius: 14px;
+      background: rgba(18, 18, 21, 0.88);
+      border: 2px solid var(--alert-accent, #f97316);
+      box-shadow: 0 16px 60px rgba(0,0,0,0.55);
+    }
+    .alert-card img,
+    .alert-card video {
+      max-width: 420px;
+      max-height: 240px;
+      object-fit: contain;
+      display: block;
+      margin: 0 auto 10px;
+    }
+    #live-timer-root {
+      position: fixed;
+      left: 50%;
+      top: 8%;
+      transform: translateX(-50%);
+      z-index: 2147483646;
+      display: none;
+      padding: 10px 18px;
+      border-radius: 10px;
+      background: rgba(18,18,21,0.88);
+      border: 1px solid rgba(249,115,22,0.75);
+      color: #f97316;
+      font-size: 56px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 4px 18px rgba(0,0,0,0.8);
+    }
+    .ovl-widget-ticker {
+      width: max-content;
+      min-width: 100%;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      animation: ovl-ticker-scroll 14s linear infinite;
+    }
+    @keyframes ovl-ticker-scroll {
+      from { transform: translateX(100%); }
+      to { transform: translateX(-100%); }
+    }
+  </style>
+  <style id="compiled-effects"></style>
+  <script src="/vendor/obs-iconify.js"></script>
+  <script src="/vendor/obs-gsap.js"></script>
+</head>
+<body>
+  <div id="scene-root"></div>
+  <div id="alert-root"></div>
+  <div id="live-timer-root"></div>
+  <script>
+    const SCENE_ID = __SCENE_ID_JSON__;
+    let currentScene = __SCENE_JSON__;
+    let currentLayers = __LAYERS_JSON__;
+    let currentEffects = __EFFECTS_JSON__;
+    const root = document.getElementById("scene-root");
+    const alertRoot = document.getElementById("alert-root");
+    const liveTimerRoot = document.getElementById("live-timer-root");
+    let liveCountdownHideTimer = null;
+    let liveCountdownZeroTimer = null;
+    const styleEl = document.getElementById("compiled-effects");
+    const layerNodes = new Map();
+    const animationNodes = new Map();
+    const animationTimelines = new Map();
+    const webcamStreams = new Map();
+    const widgetIntervals = new Map();
+
+    function sanitizeId(raw) {
+      return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+    }
+
+    function parseTopLevelBlocks(css) {
+      const cleaned = String(css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+      const blocks = [];
+      let i = 0;
+      const len = cleaned.length;
+      while (i < len) {
+        while (i < len && /\s/.test(cleaned[i])) i++;
+        if (i >= len) break;
+        const openBrace = cleaned.indexOf("{", i);
+        if (openBrace === -1) break;
+        const header = cleaned.slice(i, openBrace).trim();
+        let depth = 1;
+        let j = openBrace + 1;
+        while (j < len && depth > 0) {
+          if (cleaned[j] === "{") depth++;
+          else if (cleaned[j] === "}") depth--;
+          j++;
+        }
+        const body = cleaned.slice(openBrace + 1, j - 1).trim();
+        if (header) blocks.push({ header, body });
+        i = j;
+      }
+      return blocks;
+    }
+
+    function splitDeclarations(body) {
+      const decls = [];
+      let current = "";
+      let parenDepth = 0;
+      let quote = null;
+      for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (quote) {
+          current += ch;
+          if (ch === quote && body[i - 1] !== "\\") quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          current += ch;
+          continue;
+        }
+        if (ch === "(") parenDepth++;
+        else if (ch === ")" && parenDepth > 0) parenDepth--;
+        if (ch === ";" && parenDepth === 0) {
+          const trimmed = current.trim();
+          if (trimmed) decls.push(trimmed);
+          current = "";
+        } else {
+          current += ch;
+        }
+      }
+      const tail = current.trim();
+      if (tail) decls.push(tail);
+      return decls;
+    }
+
+    function renameKeyframeRefs(value, renames) {
+      let out = value;
+      for (const [oldName, newName] of renames.entries()) {
+        const escaped = oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp("(^|[\\s,])" + escaped + "(?=$|[\\s,])", "g");
+        out = out.replace(re, "$1" + newName);
+      }
+      return out;
+    }
+
+    function compileLayerEffects(layerId, effects) {
+      if (!effects || !effects.length) return "";
+      const safeLayer = sanitizeId(layerId);
+      const targetSelector = "#layer-" + layerId;
+      const outChunks = [];
+      const combinedAnimations = [];
+
+      for (const effect of effects) {
+        if (!effect || !effect.css_code) continue;
+        const suffix = safeLayer + "-" + sanitizeId(effect.id);
+        const blocks = parseTopLevelBlocks(effect.css_code);
+        const keyframeRenames = new Map();
+
+        for (const block of blocks) {
+          const kfMatch = block.header.match(/^@(?:-webkit-)?keyframes\s+([a-zA-Z0-9_-]+)/i);
+          if (kfMatch) {
+            keyframeRenames.set(kfMatch[1], kfMatch[1] + "-" + suffix);
+          }
+        }
+
+        for (const block of blocks) {
+          const kfMatch = block.header.match(/^(@(?:-webkit-)?keyframes\s+)([a-zA-Z0-9_-]+)([\s\S]*)$/i);
+          if (kfMatch) {
+            const newName = keyframeRenames.get(kfMatch[2]) || (kfMatch[2] + "-" + suffix);
+            outChunks.push(kfMatch[1] + newName + " {\n" + block.body + "\n}");
+            continue;
+          }
+
+          const replacedSelector = block.header.replace(/\.target(?![a-zA-Z0-9_-])/g, targetSelector);
+          const isDirectLayerRule = replacedSelector
+            .split(",")
+            .map((s) => s.trim())
+            .some((s) => s === targetSelector);
+
+          const decls = splitDeclarations(block.body);
+          const keptDecls = [];
+          let splitAnimName = "";
+          let splitAnimDur = "";
+          let splitAnimTiming = "";
+          let splitAnimDelay = "";
+          let splitAnimIter = "";
+          let splitAnimDir = "";
+          let splitAnimFill = "";
+
+          for (const decl of decls) {
+            const colonIdx = decl.indexOf(":");
+            if (colonIdx === -1) continue;
+            const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+            const val = decl.slice(colonIdx + 1).trim();
+
+            if (prop === "animation") {
+              const renamedVal = renameKeyframeRefs(val, keyframeRenames);
+              if (isDirectLayerRule) {
+                combinedAnimations.push(renamedVal);
+              } else {
+                keptDecls.push("animation: " + renamedVal);
+              }
+            } else if (prop === "animation-name" && isDirectLayerRule) {
+              splitAnimName = renameKeyframeRefs(val, keyframeRenames);
+            } else if (prop === "animation-duration" && isDirectLayerRule) {
+              splitAnimDur = val;
+            } else if (prop === "animation-timing-function" && isDirectLayerRule) {
+              splitAnimTiming = val;
+            } else if (prop === "animation-delay" && isDirectLayerRule) {
+              splitAnimDelay = val;
+            } else if (prop === "animation-iteration-count" && isDirectLayerRule) {
+              splitAnimIter = val;
+            } else if (prop === "animation-direction" && isDirectLayerRule) {
+              splitAnimDir = val;
+            } else if (prop === "animation-fill-mode" && isDirectLayerRule) {
+              splitAnimFill = val;
+            } else {
+              keptDecls.push(prop + ": " + val);
+            }
+          }
+
+          if (isDirectLayerRule && splitAnimName) {
+            combinedAnimations.push(
+              [
+                splitAnimName,
+                splitAnimDur || "1s",
+                splitAnimTiming || "ease",
+                splitAnimDelay || "0s",
+                splitAnimIter || "1",
+                splitAnimDir || "normal",
+                splitAnimFill || "none",
+              ].join(" ")
+            );
+          }
+
+          if (keptDecls.length > 0) {
+            outChunks.push(replacedSelector + " {\n  " + keptDecls.join(";\n  ") + ";\n}");
+          }
+        }
+      }
+
+      if (combinedAnimations.length > 0) {
+        outChunks.push(targetSelector + " {\n  animation: " + combinedAnimations.join(", ") + ";\n}");
+      }
+
+      return outChunks.join("\n");
+    }
+
+    function compileAllEffects(layers, effects) {
+      const effectById = new Map((effects || []).map((e) => [e.id, e]));
+      const chunks = [];
+      for (const layer of layers || []) {
+        if (layer.visible === false) continue;
+        let ids = [];
+        try {
+          const parsed = JSON.parse(layer.applied_effect_ids_json || "[]");
+          if (Array.isArray(parsed)) ids = parsed;
+        } catch {}
+        const active = ids.map((id) => effectById.get(id)).filter(Boolean);
+        if (active.length) {
+          const css = compileLayerEffects(layer.id, active);
+          if (css) chunks.push(css);
+        }
+      }
+      styleEl.textContent = chunks.join("\n");
+    }
+
+    function normalizeAssetUrl(url) {
+      if (!url) return "";
+      try {
+        if (url.startsWith("http://127.0.0.1:3456/") || url.startsWith("http://localhost:3456/")) {
+          const u = new URL(url);
+          return u.pathname;
+        }
+      } catch {}
+      return url;
+    }
+
+    function parseProps(raw) {
+      try { return JSON.parse(raw || "{}"); } catch { return {}; }
+    }
+
+    function escapeHtmlText(input) {
+      return String(input ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function widgetBackground(props) {
+      if (props.backgroundTransparent !== false) return "transparent";
+      const opacity = Math.max(0, Math.min(1, Number(props.backgroundOpacity ?? 0.85)));
+      const color = String(props.backgroundColor || "#121215");
+      const hex = color.match(/^#([0-9a-f]{6})$/i);
+      if (hex) {
+        const value = hex[1];
+        const r = parseInt(value.slice(0, 2), 16);
+        const g = parseInt(value.slice(2, 4), 16);
+        const b = parseInt(value.slice(4, 6), 16);
+        return "rgba(" + r + "," + g + "," + b + "," + opacity + ")";
+      }
+      if (color === "transparent") return "transparent";
+      return color;
+    }
+
+    function applySceneDimensions(scene) {
+      if (!scene) return;
+      document.documentElement.style.width = scene.width + "px";
+      document.documentElement.style.height = scene.height + "px";
+      document.body.style.width = scene.width + "px";
+      document.body.style.height = scene.height + "px";
+      root.style.width = scene.width + "px";
+      root.style.height = scene.height + "px";
+    }
+
+    function attachWebcam(layerId, videoEl, fallbackEl) {
+      if (webcamStreams.has(layerId)) {
+        const stream = webcamStreams.get(layerId);
+        if (stream && videoEl.srcObject !== stream) {
+          videoEl.srcObject = stream;
+          fallbackEl.style.display = "none";
+        }
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        fallbackEl.style.display = "flex";
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+        .then((stream) => {
+          webcamStreams.set(layerId, stream);
+          videoEl.srcObject = stream;
+          fallbackEl.style.display = "none";
+        })
+        .catch(() => {
+          fallbackEl.style.display = "flex";
+        });
+    }
+
+    function renderOfflineIcon(container, iconName, color) {
+      const api = window.OverlayIconify;
+      if (!api || !api.getIcon || !api.buildIcon) {
+        container.textContent = iconName || "";
+        return;
+      }
+      const data = api.getIcon(iconName || "lucide:sparkles");
+      if (!data) {
+        container.textContent = iconName || "";
+        return;
+      }
+      const built = api.buildIcon(data);
+      const viewBox = built.attributes.viewBox || "0 0 24 24";
+      container.innerHTML =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' +
+        viewBox +
+        '" preserveAspectRatio="xMidYMid meet" style="color:' +
+        (color || "#f97316") +
+        '">' +
+        built.body +
+        "</svg>";
+    }
+
+    function updateLayerContent(el, layer) {
+      const props = parseProps(layer.properties_json);
+      const prevType = el.dataset.layerType;
+
+      if (prevType !== layer.type) {
+        el.innerHTML = "";
+        el.dataset.layerType = layer.type;
+      }
+
+      if (layer.type === "text") {
+        let box = el.firstElementChild;
+        if (!box) {
+          box = document.createElement("div");
+          box.className = "ovl-text";
+          el.appendChild(box);
+        }
+        box.textContent = props.text ?? layer.name ?? "";
+        box.style.fontFamily = props.fontFamily || "Inter, system-ui, sans-serif";
+        box.style.fontSize = (props.fontSize || 36) + "px";
+        box.style.fontWeight = String(props.fontWeight || "700");
+        box.style.color = props.color || "#ffffff";
+        const align = props.textAlign || "left";
+        box.style.textAlign = align;
+        box.style.justifyContent =
+          align === "center" ? "center" : align === "right" ? "flex-end" : "flex-start";
+        box.style.textShadow = props.textShadow ? (props.textShadowValue || "0 2px 10px rgba(0,0,0,0.85)") : "none";
+      } else if (layer.type === "image") {
+        const src = normalizeAssetUrl(props.src || "");
+        let img = el.querySelector("img");
+        if (!img) {
+          el.innerHTML = "";
+          img = document.createElement("img");
+          img.className = "ovl-media";
+          el.appendChild(img);
+        }
+        if (src) {
+          if (img.getAttribute("data-src") !== src) {
+            img.setAttribute("data-src", src);
+            img.src = src;
+          }
+          img.style.display = "block";
+        } else {
+          img.style.display = "none";
+        }
+        img.style.objectFit = props.objectFit || "contain";
+      } else if (layer.type === "video") {
+        const src = normalizeAssetUrl(props.src || "");
+        let video = el.querySelector("video");
+        if (!video) {
+          el.innerHTML = "";
+          video = document.createElement("video");
+          video.className = "ovl-media";
+          video.autoplay = true;
+          video.playsInline = true;
+          el.appendChild(video);
+        }
+        video.loop = props.loop !== false;
+        video.muted = props.muted !== false;
+        video.style.objectFit = props.objectFit || "contain";
+        if (src && video.getAttribute("data-src") !== src) {
+          video.setAttribute("data-src", src);
+          video.src = src;
+          video.play().catch(() => {});
+        }
+      } else if (layer.type === "webcam") {
+        let wrap = el.querySelector(".ovl-webcam-wrap");
+        if (!wrap) {
+          el.innerHTML = "";
+          wrap = document.createElement("div");
+          wrap.className = "ovl-webcam-wrap";
+          const vid = document.createElement("video");
+          vid.className = "ovl-media";
+          vid.autoplay = true;
+          vid.muted = true;
+          vid.playsInline = true;
+          vid.style.objectFit = "cover";
+          const fb = document.createElement("div");
+          fb.className = "ovl-webcam-fallback";
+          fb.textContent = props.label || "Webcam";
+          wrap.appendChild(vid);
+          wrap.appendChild(fb);
+          el.appendChild(wrap);
+          attachWebcam(layer.id, vid, fb);
+        }
+        const vid = wrap.querySelector("video");
+        wrap.style.borderRadius = (props.borderRadius ?? 8) + "px";
+        if (vid) {
+          vid.style.transform = props.mirror ? "scaleX(-1)" : "none";
+        }
+      } else if (layer.type === "icon") {
+        let box = el.firstElementChild;
+        if (!box) {
+          box = document.createElement("div");
+          box.className = "ovl-icon";
+          el.appendChild(box);
+        }
+        const iconName = props.iconName || "lucide:sparkles";
+        const color = props.color || "#f97316";
+        if (
+          box.dataset.iconName !== iconName ||
+          box.dataset.iconColor !== color
+        ) {
+          box.dataset.iconName = iconName;
+          box.dataset.iconColor = color;
+          renderOfflineIcon(box, iconName, color);
+        }
+      } else if (layer.type === "widget") {
+        if (el.dataset.widgetSignature !== JSON.stringify(props)) {
+          el.innerHTML = "";
+          el.dataset.widgetSignature = JSON.stringify(props);
+          el.style.width = "100%";
+          el.style.height = "100%";
+          el.style.background = widgetBackground(props);
+          el.style.color = props.textColor || "#ffffff";
+          el.style.overflow = "hidden";
+
+          if (widgetIntervals.has(layer.id)) {
+            clearInterval(widgetIntervals.get(layer.id));
+            widgetIntervals.delete(layer.id);
+          }
+
+          if (props.widgetType === "goal_bar") {
+            const wrap = document.createElement("div");
+            const fontSize = Number(props.fontSize) || 18;
+            wrap.style.cssText = "height:100%;padding:18px;display:flex;flex-direction:column;justify-content:center;";
+            const head = document.createElement("div");
+            head.style.cssText = "display:flex;justify-content:space-between;font-size:" + fontSize + "px;font-weight:700;margin-bottom:12px;";
+            const target = Math.max(1, Number(props.target) || 1);
+            const current = Math.max(0, Number(props.current) || 0);
+            const pct = Math.max(0, Math.min(100, current / target * 100));
+            head.innerHTML = "<span>" + escapeHtmlText(props.title || "Meta") + "</span><span>" + current + "/" + target + " · " + Math.round(pct) + "%</span>";
+            const track = document.createElement("div");
+            track.style.cssText = "height:24px;border-radius:6px;background:rgba(255,255,255,.10);overflow:hidden;";
+            const bar = document.createElement("div");
+            bar.style.cssText = "height:100%;transition:width .5s ease;background:" + (props.barColor || "#f97316") + ";width:" + pct + "%;";
+            track.appendChild(bar);
+            wrap.appendChild(head);
+            wrap.appendChild(track);
+            el.appendChild(wrap);
+          } else if (props.widgetType === "clock") {
+            const wrap = document.createElement("div");
+            const fontSize = Number(props.fontSize) || 36;
+            const dateFontSize = Number(props.dateFontSize) || Math.round(fontSize * 0.45);
+            wrap.style.cssText = "height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:ui-monospace,monospace;";
+            const time = document.createElement("div");
+            time.style.cssText = "font-size:" + fontSize + "px;font-weight:800;";
+            const date = document.createElement("div");
+            date.style.cssText = "font-size:" + dateFontSize + "px;opacity:.8;margin-top:4px;";
+            wrap.appendChild(time);
+            wrap.appendChild(date);
+            el.appendChild(wrap);
+            const updateClock = () => {
+              const now = new Date();
+              time.textContent = now.toLocaleTimeString([], { hour12: props.format24 === false });
+              date.textContent = props.showDate === false ? "" : now.toLocaleDateString();
+            };
+            updateClock();
+            widgetIntervals.set(layer.id, setInterval(updateClock, 1000));
+          } else if (props.widgetType === "countdown") {
+            const wrap = document.createElement("div");
+            const fontSize = Number(props.fontSize) || 36;
+            wrap.style.cssText = "height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;";
+            const title = document.createElement("div");
+            title.textContent = props.title || "Cuenta regresiva";
+            title.style.cssText = "font-size:12px;opacity:.75;margin-bottom:6px;";
+            const value = document.createElement("div");
+            value.style.cssText = "font-family:ui-monospace,monospace;font-size:" + fontSize + "px;font-weight:800;color:" + (props.barColor || "#f97316") + ";";
+            wrap.appendChild(title);
+            wrap.appendChild(value);
+            el.appendChild(wrap);
+            let remaining = Math.max(0, Number(props.countdownSeconds) || 0);
+            const updateCountdown = () => {
+              const m = Math.floor(remaining / 60);
+              const s = remaining % 60;
+              value.textContent = m + ":" + String(s).padStart(2, "0");
+            };
+            updateCountdown();
+            if (props.countdownRunning !== false) {
+              widgetIntervals.set(layer.id, setInterval(() => {
+                remaining = Math.max(0, remaining - 1);
+                updateCountdown();
+              }, 1000));
+            }
+          } else if (props.widgetType === "ticker") {
+            const ticker = document.createElement("div");
+            const fontSize = Number(props.fontSize) || 18;
+            const textColor = String(props.textColor || "#ffffff");
+            ticker.className = "ovl-widget-ticker";
+            ticker.style.cssText =
+              "width:max-content;" +
+              "min-width:100%;" +
+              "height:100%;" +
+              "display:flex;" +
+              "align-items:center;" +
+              "white-space:nowrap;" +
+              "font-size:" + fontSize + "px;" +
+              "font-weight:700;" +
+              "color:" + textColor + ";";
+            const text = String(
+              props.text ??
+              props.tickerText ??
+              props.title ??
+              "SÍGUENOS · ¡Bienvenidos al directo!"
+            );
+            ticker.innerHTML =
+              "<span>" + escapeHtmlText(text) + "</span>" +
+              "<span style=\"margin:0 48px\">" + escapeHtmlText(text) + "</span>" +
+              "<span>" + escapeHtmlText(text) + "</span>";
+            el.appendChild(ticker);
+          }
+        }
+      }
+    }
+
+    function renderScene(scene, layers) {
+      applySceneDimensions(scene);
+      compileAllEffects(layers, currentEffects);
+      const sorted = [...(layers || [])].sort((a, b) => a.z_index - b.z_index);
+      const activeIds = new Set(sorted.map((l) => l.id));
+
+      for (const [id, node] of layerNodes.entries()) {
+        if (!activeIds.has(id)) {
+          if (widgetIntervals.has(id)) {
+            clearInterval(widgetIntervals.get(id));
+            widgetIntervals.delete(id);
+          }
+          const timeline = animationTimelines.get(id);
+          if (timeline) timeline.kill();
+          animationTimelines.delete(id);
+          animationNodes.delete(id);
+          node.remove();
+          layerNodes.delete(id);
+        }
+      }
+
+      for (const layer of sorted) {
+        let outer = layerNodes.get(layer.id);
+        let animationEl = animationNodes.get(layer.id);
+        let inner = outer ? outer.querySelector(":scope > .ovl-animation > [id]") : null;
+        if (!outer) {
+          outer = document.createElement("div");
+          outer.className = "ovl-layer";
+          outer.dataset.layerId = layer.id;
+
+          animationEl = document.createElement("div");
+          animationEl.className = "ovl-animation";
+
+          inner = document.createElement("div");
+          inner.id = "layer-" + layer.id;
+          inner.style.width = "100%";
+          inner.style.height = "100%";
+          animationEl.appendChild(inner);
+          outer.appendChild(animationEl);
+          root.appendChild(outer);
+          layerNodes.set(layer.id, outer);
+          animationNodes.set(layer.id, animationEl);
+        } else if (!animationEl) {
+          animationEl = outer.querySelector(":scope > .ovl-animation");
+          if (animationEl) animationNodes.set(layer.id, animationEl);
+          inner = animationEl ? animationEl.querySelector(":scope > [id]") : null;
+        }
+
+        outer.style.left = layer.x + "px";
+        outer.style.top = layer.y + "px";
+        outer.style.width = layer.width + "px";
+        outer.style.height = layer.height + "px";
+        outer.style.zIndex = String(layer.z_index ?? 0);
+        outer.style.transform = "rotate(" + (layer.rotation ?? 0) + "deg)";
+        outer.style.display = layer.visible === false ? "none" : "block";
+        if (animationEl) animationEl.style.opacity = String(layer.opacity ?? 1);
+        if (inner) updateLayerContent(inner, layer);
+
+        const previousAnimation = animationTimelines.get(layer.id);
+        if (previousAnimation) {
+          previousAnimation.kill();
+          animationTimelines.delete(layer.id);
+        }
+
+        let animation = {};
+        try {
+          animation = JSON.parse(layer.animation_json || "{}");
+        } catch {}
+        const keyframes = Array.isArray(animation.keyframes) ? [...animation.keyframes].sort((a, b) => a.time - b.time) : [];
+        if (animation.enabled === true && keyframes.length >= 2 && animationEl && window.gsap) {
+          const timeline = window.gsap.timeline({
+            repeat: animation.loop ? -1 : 0,
+            yoyo: animation.yoyo === true,
+          });
+          if (keyframes[0]) {
+            timeline.set(animationEl, {
+              x: Number(keyframes[0].x) || 0,
+              y: Number(keyframes[0].y) || 0,
+              scale: Number(keyframes[0].scale) || 1,
+              rotation: Number(keyframes[0].rotation) || 0,
+              opacity: keyframes[0].opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(keyframes[0].opacity))),
+            }, Math.max(0, Math.min(Number(animation.duration) || 5, Number(keyframes[0].time) || 0)));
+          }
+          for (let i = 1; i < keyframes.length; i++) {
+            const previous = keyframes[i - 1];
+            const keyframe = keyframes[i];
+            const previousTime = Math.max(0, Math.min(Number(animation.duration) || 5, Number(previous.time) || 0));
+            const keyframeTime = Math.max(previousTime, Math.min(Number(animation.duration) || 5, Number(keyframe.time) || 0));
+            timeline.to(animationEl, {
+              x: Number(keyframe.x) || 0,
+              y: Number(keyframe.y) || 0,
+              scale: Number(keyframe.scale) || 1,
+              rotation: Number(keyframe.rotation) || 0,
+              opacity: keyframe.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(keyframe.opacity))),
+              duration: Math.max(0.01, keyframeTime - previousTime),
+              ease: keyframe.ease || "power2.inOut",
+            }, previousTime);
+          }
+          animationTimelines.set(layer.id, timeline);
+        } else if (animationEl) {
+          animationEl.style.transform = "none";
+        }
+      }
+    }
+
+    renderScene(currentScene, currentLayers);
+
+    async function fetchLatestScene() {
+      try {
+        const res = await fetch("/api/scene/" + encodeURIComponent(SCENE_ID));
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.effects)) currentEffects = data.effects;
+          if (data.scene && data.layers) {
+            currentScene = data.scene;
+            currentLayers = data.layers;
+            renderScene(currentScene, currentLayers);
+          }
+        }
+      } catch {}
+    }
+
+    function renderAlert(payload) {
+      const alert = payload.alert || {};
+      let styles = {};
+      try { styles = JSON.parse(alert.styles_json || "{}"); } catch {}
+      let message = String(alert.message_template || "¡Gracias {user}!");
+      message = message
+        .replaceAll("{user}", payload.user || "Usuario")
+        .replaceAll("{amount}", payload.amount || "")
+        .replaceAll("{months}", payload.months || "");
+
+      alertRoot.className = "active";
+      alertRoot.innerHTML = "";
+      const card = document.createElement("div");
+      card.className = "alert-card";
+      card.style.setProperty("--alert-accent", styles.accentColor || "#f97316");
+
+      const mediaUrl = normalizeAssetUrl(alert.media_url || "");
+      if (mediaUrl) {
+        const ext = mediaUrl.toLower().split("?")[0].split(".").pop();
+        let media;
+        if (["mp4", "webm", "mov"].includes(ext)) {
+          media = document.createElement("video");
+          media.autoplay = true;
+          media.loop = true;
+          media.muted = true;
+          media.playsInline = true;
+        } else {
+          media = document.createElement("img");
+        }
+        media.src = mediaUrl;
+        card.appendChild(media);
+      }
+
+      const text = document.createElement("div");
+      text.textContent = message;
+      text.style.color = styles.textColor || "#ffffff";
+      text.style.fontSize = (styles.textSize || 42) + "px";
+      text.style.fontWeight = "800";
+      card.appendChild(text);
+      alertRoot.appendChild(card);
+
+      if (alert.audio_url) {
+        const audio = new Audio(normalizeAssetUrl(alert.audio_url));
+        audio.volume = Math.max(0, Math.min(1, Number(alert.volume) || 0.8));
+        audio.play().catch(() => {});
+      }
+
+      const duration = Math.max(1, Number(alert.duration) || 5) * 1000;
+      if (window.gsap) {
+        const entry = styles.entry || "bounce";
+        if (entry === "slide") {
+          window.gsap.from(card, { x: -120, opacity: 0, duration: 0.5, ease: "power2.out" });
+        } else if (entry === "fade") {
+          window.gsap.from(card, { opacity: 0, duration: 0.6, ease: "power1.out" });
+        } else {
+          window.gsap.from(card, { scale: 0, opacity: 0, duration: 0.7, ease: "elastic.out(1,0.5)" });
+        }
+        window.gsap.to(card, { opacity: 0, y: -20, duration: 0.45, delay: Math.max(0.5, duration / 1000 - 0.45), onComplete: () => {
+          alertRoot.className = "";
+          alertRoot.innerHTML = "";
+        }});
+      } else {
+        setTimeout(() => {
+          alertRoot.className = "";
+          alertRoot.innerHTML = "";
+        }, duration);
+      }
+    }
+
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      const ws = new WebSocket(proto + location.host + "/ws");
+      ws.onopen = () => {
+        fetchLatestScene();
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if ((data.type === "scene_updated" || data.type === "SCENE_UPDATED") && data.scene_id === SCENE_ID) {
+            if (data.scene) currentScene = data.scene;
+            if (Array.isArray(data.layers)) currentLayers = data.layers;
+            renderScene(currentScene, currentLayers);
+          } else if ((data.type === "scene_updated" || data.type === "SCENE_UPDATED") && data.layers && !data.scene_id) {
+            currentLayers = data.layers;
+            renderScene(currentScene, currentLayers);
+          } else if (data.type === "effects_updated" && Array.isArray(data.effects)) {
+            currentEffects = data.effects;
+            compileAllEffects(currentLayers, currentEffects);
+          } else if (data.type === "TRIGGER_ALERT" && data.scene_id === SCENE_ID) {
+            renderAlert(data);
+          } else if (data.type === "PLAY_SOUND" && data.scene_id === SCENE_ID) {
+            const audio = new Audio(normalizeAssetUrl(data.url || ""));
+            audio.volume = Math.max(0, Math.min(1, Number(data.volume) || 0.8));
+            audio.play().catch(() => {});
+          } else if (data.type === "LIVE_TIMER" && data.scene_id === SCENE_ID) {
+            const seconds = Math.max(0, Number(data.seconds) || 0);
+            const minutes = Math.floor(seconds / 60);
+            const remainder = seconds % 60;
+            liveTimerRoot.textContent = minutes + ":" + String(remainder).padStart(2, "0");
+            liveTimerRoot.style.opacity = "1";
+            liveTimerRoot.style.transition = "opacity .35s ease";
+            liveTimerRoot.style.display = data.running || seconds > 0 ? "block" : "none";
+            if (liveCountdownHideTimer) clearTimeout(liveCountdownHideTimer);
+            if (liveCountdownZeroTimer) clearTimeout(liveCountdownZeroTimer);
+            if (seconds === 0 && (data.running || liveTimerRoot.style.display === "block")) {
+              liveTimerRoot.style.display = "block";
+              liveCountdownZeroTimer = setTimeout(() => {
+                liveCountdownHideTimer = setTimeout(() => {
+                  liveTimerRoot.style.opacity = "0";
+                  setTimeout(() => {
+                    liveTimerRoot.style.display = "none";
+                  }, 350);
+                }, 2650);
+              }, 0);
+            }
+          } else if (data.type === "HIDE_COUNTDOWN" && data.scene_id === SCENE_ID) {
+            if (liveCountdownHideTimer) clearTimeout(liveCountdownHideTimer);
+            if (liveCountdownZeroTimer) clearTimeout(liveCountdownZeroTimer);
+            liveTimerRoot.style.transition = "opacity .35s ease";
+            liveTimerRoot.style.opacity = "0";
+            setTimeout(() => {
+              liveTimerRoot.style.display = "none";
+              liveTimerRoot.textContent = "";
+            }, 350);
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        setTimeout(connectWs, 2000);
+      };
+      setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "heartbeat" }));
+        }
+      }, 2000);
+    }
+
+    connectWs();
+  </script>
+</body>
+</html>
