@@ -38,6 +38,7 @@ import type {
   Scene,
   ServerStatus,
 } from "../types/studio";
+import type { SceneTemplate } from "../data/sceneTemplates";
 
 const MAX_HISTORY = 30;
 
@@ -54,6 +55,7 @@ interface PanelVisibility {
   rightDockOpen: boolean;
   shortcutsModalOpen: boolean;
   newProjectModalOpen: boolean;
+  templateGalleryModalOpen: boolean;
 }
 
 interface AddLayerOptions {
@@ -124,6 +126,7 @@ interface StudioState {
 
   selectScene: (sceneId: string) => void;
   createScene: () => void;
+  createSceneFromTemplate: (template: SceneTemplate) => void;
   duplicateScene: (sceneId: string) => void;
   deleteScene: (sceneId: string) => void;
   renameScene: (sceneId: string, name: string) => void;
@@ -248,6 +251,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     rightDockOpen: true,
     shortcutsModalOpen: false,
     newProjectModalOpen: false,
+    templateGalleryModalOpen: false,
   },
   assets: [],
   cssEffects: [],
@@ -453,6 +457,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         rightDockOpen: true,
         shortcutsModalOpen: false,
         newProjectModalOpen: false,
+        templateGalleryModalOpen: false,
       },
     }),
 
@@ -482,6 +487,60 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     get().fitZoomToViewport();
     syncActiveSceneAsync(get());
     toast.success(`Escena "${newScene.name}" creada`);
+  },
+
+  createSceneFromTemplate: (template) => {
+    const state = get();
+    if (!state.activeProject) {
+      toast.error("No hay un proyecto activo");
+      return;
+    }
+
+    const newScene: Scene = {
+      id: crypto.randomUUID(),
+      project_id: state.activeProject.id,
+      name: template.name,
+      width: template.width,
+      height: template.height,
+    };
+
+    const newLayers: Layer[] = template.layers.map((spec, index) => {
+      const id = crypto.randomUUID();
+      const baseProps = JSON.parse(getDefaultPropsJson(spec.type)) as Record<string, unknown>;
+      const mergedProps = spec.properties ? { ...baseProps, ...spec.properties } : baseProps;
+      return {
+        id,
+        scene_id: newScene.id,
+        type: spec.type,
+        name: spec.name,
+        x: spec.x - spec.width / 2,
+        y: spec.y - spec.height / 2,
+        width: spec.width,
+        height: spec.height,
+        rotation: 0,
+        opacity: spec.opacity ?? 1,
+        z_index: index,
+        visible: true,
+        locked: false,
+        properties_json: JSON.stringify(mergedProps),
+        applied_effect_ids_json: JSON.stringify(spec.effectIds ?? []),
+        animation_json: spec.animation ? JSON.stringify(spec.animation) : "{}",
+      };
+    });
+
+    set({
+      past: pushPast(state),
+      future: [],
+      scenes: [...state.scenes, newScene],
+      layers: [...state.layers, ...newLayers],
+      activeSceneId: newScene.id,
+      selectedLayerId: null,
+      isDirty: true,
+    });
+    get().fitZoomToViewport();
+    syncActiveSceneAsync(get());
+    void get().saveProject(true);
+    toast.success(`Plantilla "${template.name}" creada`);
   },
 
   duplicateScene: (sceneId) => {

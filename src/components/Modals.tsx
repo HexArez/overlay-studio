@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { FolderPlus, Keyboard, X } from "lucide-react";
 import { useStudioStore } from "../store/useStudioStore";
+import { TemplateGalleryModal } from "./TemplateGalleryModal";
 
 const SHORTCUTS = [
   ["Ctrl/Cmd + Z", "Deshacer última acción (hasta 30 pasos)"],
@@ -31,6 +32,7 @@ export function Modals() {
 
   return (
     <>
+      <TemplateGalleryModal />
       {shortcutsOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-2"

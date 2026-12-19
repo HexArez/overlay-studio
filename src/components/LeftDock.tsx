@@ -1,5 +1,6 @@
 import { useEffect, useState, type DragEvent } from "react";
 import {
+  LayoutTemplate,
   Copy,
   FileAudio,
   FileImage,
@@ -56,6 +57,7 @@ export function LeftDock() {
   const addLayerFromAsset = useStudioStore((s) => s.addLayerFromAsset);
   const importAssetViaDialog = useStudioStore((s) => s.importAssetViaDialog);
   const importAssetFromFile = useStudioStore((s) => s.importAssetFromFile);
+  const togglePanel = useStudioStore((s) => s.togglePanel);
 
   const [editingSceneId, setEditingSceneId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
@@ -124,6 +126,15 @@ export function LeftDock() {
                 Escenas ({scenes.length})
               </span>
               <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => togglePanel("templateGalleryModalOpen", true)}
+                  title="Nueva escena desde plantilla"
+                  className="h-5 px-1 rounded hover:bg-white/[0.08] text-[#f97316] flex items-center gap-1 cursor-pointer"
+                >
+                  <LayoutTemplate className="w-3 h-3" />
+                  <span className="text-[9px] font-semibold">Plantilla</span>
+                </button>
                 <button
                   type="button"
                   onClick={createScene}

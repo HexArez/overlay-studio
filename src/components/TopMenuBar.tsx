@@ -128,6 +128,16 @@ export function TopMenuBar() {
                 className={itemClass}
                 onClick={() => {
                   closeAll();
+                  togglePanel("templateGalleryModalOpen", true);
+                }}
+              >
+                <span>Nueva escena desde plantilla...</span>
+              </button>
+              <button
+                type="button"
+                className={itemClass}
+                onClick={() => {
+                  closeAll();
                   void saveProject();
                 }}
               >
